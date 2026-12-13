@@ -5,7 +5,8 @@
 //   { "tasks": [
 //       { "name": "server", "cwd": "backend", "argv": ["./gradlew", "bootRun"] },
 //       { "name": "client", "cwd": "frontend", "cmd": "npm start" } ] }
-// `cwd` is relative to the tasks file's project root. `cmd` runs through `sh -c`.
+// `cwd` is relative to the tasks file's project root. `cmd` runs through `sh -c`
+// (`cmd.exe /d /c` on Windows). Use `argv` for something shell-independent.
 // Defaults (below) are always offered too: the scripts of the nearest package.json,
 // run with the package manager its lockfile says (bun, pnpm, yarn, else npm).
 //
@@ -16,14 +17,70 @@
 // from tasks.json.  Esc: leave.
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { exec, focused, terminals, run, theme, props, closeOverlay, readTextFile, writeTextFile, notify } from "herdr";
+import { exec, hc, home, focused, terminals, run, theme, props, closeOverlay, readTextFile, writeTextFile, notify, window as appWindow } from "herdr";
 
 const LABEL = "herdr.task";
 const FILE = ".herdr/tasks.json";
+// window() is null while `herdr-app check` runs, so fall back to the home folder's shape.
+const WIN = appWindow()?.platform === "windows" || /^[A-Za-z]:[\\/]/.test(home());
+const SEP_RE = /[\\/]/;
 
-const dirname = (p) => (p.lastIndexOf("/") > 0 ? p.slice(0, p.lastIndexOf("/")) : "/");
-const join = (a, b) => (b.startsWith("/") ? b : `${a}/${b}`.replace(/\/\.$/, ""));
-const rel = (base, p) => (p === base ? "" : p.startsWith(base + "/") ? p.slice(base.length + 1) : p);
+// Paths come as `/home/me/app` or `C:\Users\me\app` (or `\\server\share`).
+const rootLength = (p) => (p.match(/^([A-Za-z]:[\\/]|\/)/)?.[0].length ?? 0);
+const isAbs = (p) => /^([A-Za-z]:[\\/]|[\\/])/.test(p);
+
+// Parent folder; returns the path itself at a root (`/`, `C:\`) so callers can stop.
+function dirname(p) {
+  const root = rootLength(p);
+  let end = p.length;
+  while (end > root && SEP_RE.test(p[end - 1])) end--;
+  let i = end - 1;
+  while (i >= root && !SEP_RE.test(p[i])) i--;
+  if (i < root) return p.slice(0, root) || p;
+  let j = i;
+  while (j > root && SEP_RE.test(p[j - 1])) j--;
+  return p.slice(0, Math.max(j, root)) || p;
+}
+
+function join(a, b) {
+  if (isAbs(b)) return b;
+  const relPart = b.replace(/^\.([\\/]|$)/, "");
+  if (!relPart) return a;
+  const base = a.replace(/[\\/]+$/, "");
+  return WIN ? `${base}\\${relPart.replace(/\//g, "\\")}` : `${base}/${relPart}`;
+}
+
+// `p` relative to `base`, or `p` itself when it isn't inside `base`.
+function rel(base, p) {
+  if (p === base) return "";
+  const inside = p.slice(0, base.length) === base && SEP_RE.test(p[base.length] ?? "");
+  return inside ? p.slice(base.length + 1) : p;
+}
+
+// Absent, unreadable or not a valid path: all mean "not here", keep walking up.
+async function readFile(path) {
+  try {
+    return await readTextFile(path, { on: null });
+  } catch {
+    return null;
+  }
+}
+
+// Create a folder; a failure is ignored here, and the write that follows reports the real problem.
+async function makeDir(dir) {
+  await (WIN
+    ? exec("cmd.exe", ["/d", "/c", `mkdir "${dir}"`])
+    : exec("mkdir", ["-p", dir])
+  ).catch(() => {});
+}
+
+function parseJson(text, file) {
+  try {
+    return JSON.parse(text);
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${file}: ${err?.message ?? err}`);
+  }
+}
 
 // A terminal's labels, whatever shape the core reports them in.
 function labelOf(term, key) {
@@ -37,23 +94,16 @@ function labelOf(term, key) {
 }
 
 async function exists(path) {
-  try {
-    return (await readTextFile(path, { on: null })) != null;
-  } catch {
-    return false;
-  }
+  return (await readFile(path)) != null;
 }
 
 // The nearest folder at or above `dir` holding `file`, and its text.
 async function findUp(dir, file) {
   for (;;) {
-    let text = null;
-    try {
-      text = await readTextFile(`${dir}/${file}`, { on: null });
-    } catch {}
+    const text = await readFile(join(dir, file));
     if (text != null) return { dir, text };
     const up = dirname(dir);
-    if (up === dir) return null;
+    if (!up || up === dir) return null;
     dir = up;
   }
 }
@@ -66,6 +116,7 @@ export default class Tasks extends View {
     this.favs = [];
     this.defaults = [];
     this.loading = true;
+    this.busy = false;
     this.error = null;
     this.filter = "";
     this.naming = null; // { cmd, cwd, suggested } while asking a favorite's name
@@ -95,7 +146,8 @@ export default class Tasks extends View {
     });
   }
 
-  close() {
+  // Not named `close`: Herdr calls a view's `close(cx)` as its cleanup hook.
+  dismiss() {
     closeOverlay(props().overlay);
   }
 
@@ -112,7 +164,7 @@ export default class Tasks extends View {
 
     this.favs = [];
     if (tf) {
-      const j = JSON.parse(tf.text);
+      const j = parseJson(tf.text, join(tf.dir, FILE));
       this.favs = (j.tasks ?? []).map((x) => this.normalize(tf.dir, x));
     }
 
@@ -123,9 +175,9 @@ export default class Tasks extends View {
         scripts = JSON.parse(pkg.text).scripts ?? {};
       } catch {}
       let runner = "npm run";
-      if ((await exists(`${pkg.dir}/bun.lock`)) || (await exists(`${pkg.dir}/bun.lockb`))) runner = "bun run";
-      else if (await exists(`${pkg.dir}/pnpm-lock.yaml`)) runner = "pnpm run";
-      else if (await exists(`${pkg.dir}/yarn.lock`)) runner = "yarn";
+      if ((await exists(join(pkg.dir, "bun.lock"))) || (await exists(join(pkg.dir, "bun.lockb")))) runner = "bun run";
+      else if (await exists(join(pkg.dir, "pnpm-lock.yaml"))) runner = "pnpm run";
+      else if (await exists(join(pkg.dir, "yarn.lock"))) runner = "yarn";
       this.defaults = Object.keys(scripts)
         .map((name) => ({
           ...this.normalize(pkg.dir, { name, cmd: `${runner} ${name}`, detail: scripts[name] }),
@@ -137,7 +189,8 @@ export default class Tasks extends View {
   }
 
   normalize(root, x) {
-    const argv = x.argv ?? (x.cmd ? ["sh", "-c", x.cmd] : null);
+    const shell = WIN ? ["cmd.exe", "/d", "/c"] : ["sh", "-c"];
+    const argv = x.argv ?? (x.cmd ? [...shell, x.cmd] : null);
     return {
       name: x.name ?? (argv ? argv.join(" ") : "?"),
       cwd: join(root, x.cwd ?? "."),
@@ -162,26 +215,55 @@ export default class Tasks extends View {
     return [...pick(this.favs, true), ...pick(this.defaults, false)];
   }
 
-  // Closing the dialog cancels this view's pending work, so the whole sequence
-  // (optional kill, create the tab, label its terminal) is one shell command that
-  // keeps running on its own.
-  start(task, killAddress = "") {
-    if (!task.argv) return notify({ title: "Task has no command", body: task.name, level: "error" });
-    const script = [
-      'if [ -n "$5" ]; then hc kill "$5" >/dev/null 2>&1; fi',
-      'out=$(herdr-app do tab.new --name "$1" --folder "$2" --argv "$3" --focus false) || { echo "$out"; exit 1; }',
-      't=$(printf "%s" "$out" | sed -n \'s/.*"terminal": *"\\([^"]*\\)".*/\\1/p\')',
-      '[ -n "$t" ] || { echo "$out"; exit 1; }',
-      'hc label "$t" "$4"',
-    ].join("\n");
-    return exec("sh", ["-c", script, "sh", task.name, task.cwd, JSON.stringify(task.argv), `${LABEL}=${task.key}`, killAddress]);
+  // Optional kill, create the background tab, label its terminal. No shell is
+  // involved, so it behaves the same on every OS. Any failure throws with the
+  // reason; nothing is left half-started except a tab that exists but is unlabeled.
+  async start(task, killAddress = "") {
+    if (!task.argv?.length) throw new Error(`"${task.name}" has no command (set "argv" or "cmd").`);
+    if (killAddress) await hc(["kill", killAddress]).catch(() => {});
+    const r = await exec("herdr-app", [
+      "do", "tab.new", "--name", task.name, "--folder", task.cwd, "--argv", JSON.stringify(task.argv), "--focus", "false",
+    ]);
+    let out = null;
+    try {
+      out = JSON.parse(r.stdout);
+    } catch {}
+    if (r.code !== 0 || out?.error) {
+      throw new Error(out?.error ?? (r.stderr.trim() || r.stdout.trim() || `herdr-app exited with ${r.code}`));
+    }
+    const terminal = out?.terminal;
+    if (!terminal) throw new Error(`No terminal was created: ${r.stdout.trim() || "empty reply"}`);
+    const l = await hc(["label", terminal, `${LABEL}=${task.key}`]);
+    if (l.code !== 0) throw new Error(`Started, but labeling failed: ${l.stderr.trim()}`);
+  }
+
+  // The dialog stays open while a task starts: closing it would cancel this
+  // view's pending work, and a failure needs somewhere to be shown.
+  launch(row, cx, killAddress = "") {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        await this.start(row.task, killAddress);
+        this.dismiss();
+      } catch (err) {
+        const message = String(err?.message ?? err);
+        this.error = `Could not start "${row.task.name}": ${message}`;
+        notify({ title: "Task did not start", body: `${row.task.name}: ${message}`, level: "error" });
+      }
+      this.busy = false;
+      cx.notify();
+    });
   }
 
   activate(row, cx) {
-    if (!row) return;
-    this.close();
-    if (row.term) run("terminal.peek", { terminal: row.term.address });
-    else this.start(row.task);
+    if (!row || this.busy) return;
+    if (row.term) {
+      this.dismiss();
+      run("terminal.peek", { terminal: row.term.address });
+    } else this.launch(row, cx);
   }
 
   stop(row) {
@@ -190,9 +272,8 @@ export default class Tasks extends View {
   }
 
   restart(row, cx) {
-    if (!row) return;
-    this.close();
-    this.start(row.task, row.term?.address ?? "");
+    if (!row || this.busy) return;
+    this.launch(row, cx, row.term?.address ?? "");
   }
 
   // ctrl+f: ask a name for the selected default (or the typed command).
@@ -213,9 +294,9 @@ export default class Tasks extends View {
     const name = row.task.name;
     cx.spawn(async (cx) => {
       try {
-        const path = `${this.tasksRoot}/${FILE}`;
+        const path = join(this.tasksRoot, FILE);
         const existing = await readTextFile(path, { on: null });
-        const j = JSON.parse(existing);
+        const j = parseJson(existing, path);
         const i = (j.tasks ?? []).findIndex((x) => (x.name ?? (x.argv ? x.argv.join(" ") : "?")) === name);
         if (i < 0) return notify({ title: "Favorite not found in file", body: name, level: "error" });
         j.tasks.splice(i, 1);
@@ -245,19 +326,19 @@ export default class Tasks extends View {
     cx.spawn(async (cx) => {
       try {
         const base = this.tasksRoot ?? this.root;
-        const path = `${base}/${FILE}`;
+        const path = join(base, FILE);
         let existing = null;
         try {
           existing = await readTextFile(path, { on: null });
         } catch {}
-        const j = existing ? JSON.parse(existing) : { tasks: [] };
+        const j = existing ? parseJson(existing, path) : { tasks: [] };
         j.tasks ??= [];
         const entry = { name };
         const cwd = rel(base, target.cwd);
         if (cwd) entry.cwd = cwd;
         entry.cmd = target.cmd;
         j.tasks.push(entry);
-        await exec("mkdir", ["-p", `${base}/.herdr`]);
+        await makeDir(join(base, ".herdr"));
         await writeTextFile(path, JSON.stringify(j, null, 2) + "\n", existing);
         this.naming = null;
         this.filter = "";
@@ -314,7 +395,7 @@ export default class Tasks extends View {
       items.push(rowEl(r, i));
     });
 
-    const where = this.root ? `${this.root.split("/").pop()} · ${this.tasksRoot ? FILE : "no " + FILE}` : "";
+    const where = this.root ? `${this.root.split(SEP_RE).filter(Boolean).pop() ?? this.root} · ${this.tasksRoot ? FILE : "no " + FILE}` : "";
     const empty = this.filter.trim()
       ? `No matching task. ctrl+f saves “${this.filter.trim()}” as a favorite.`
       : "No tasks here. Type a command and press ctrl+f to save it as a favorite.";
@@ -332,7 +413,7 @@ export default class Tasks extends View {
         const ctrl = e.modifiers.control;
         if (k === "escape") {
           if (this.naming) this.cancelNaming();
-          else return this.close();
+          else return this.dismiss();
         } else if (this.naming) return;
         else if (k === "down" || (ctrl && k === "n")) move(1);
         else if (k === "up" || (ctrl && k === "p")) move(-1);
@@ -360,6 +441,7 @@ export default class Tasks extends View {
               .child(div().text_size(11).text_color(t.dim).child(`in ${rel(this.root, this.naming.cwd) || "."}`))
           : v_flex().id("tasks-list").w_full().h(Math.max(40, Math.min(360, rows.length * 36 + heads * 24 + 8))).min_h(0).overflow_y_scrollbar()
               .when(this.loading, (el) => el.child(div().p(10).text_color(t.dim).child("Looking for tasks…")))
+              .when(this.busy, (el) => el.child(div().p(10).text_color(t.dim).child("Starting…")))
               .when(!this.loading && this.error, (el) => el.child(div().p(10).text_color(t.blocked).child(this.error)))
               .when(!this.loading && !this.error && !rows.length, (el) => el.child(div().p(10).text_color(t.dim).child(empty)))
               .children(items),
