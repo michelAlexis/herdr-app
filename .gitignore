@@ -22,7 +22,6 @@ update-notes*
 
 # shipped content: ignore all, allow only yours
 layouts/*
-!layouts/.state/
 mods/*
 !mods/tmux-prefix/
 !mods/tasks/
